@@ -12,10 +12,13 @@
 // that the holiday carries no leading or trailing white space, no
 // control or non-printable characters that would corrupt the judged
 // text, and that it really is a name plus a celebration line: a name
-// before the colon and something to do after it.
+// before the colon and something to do after it. After writing, it
+// reads entry.txt back and compares it byte-for-byte, so a truncated
+// write, a wrong encoding, or a racing overwrite fails loudly instead
+// of silently handing the gate a corrupted entry.
 
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 
 const HOLIDAY =
   "Stairwell Echo Day: hum one soft note in the stairwell, wait for the building to hum it back, and let the echo have the last word.";
@@ -78,6 +81,31 @@ function checkHoliday(line: string): void {
       "Holiday needs both a name and a celebration line, neither empty.",
     );
   }
+  // Stricter shape: exactly one colon separates the two halves, so a
+  // second colon cannot blur where the name ends. The name must look
+  // like a holiday name (starts with a capital, words of letters,
+  // spaces or hyphens only, no trailing punctuation), and the
+  // celebration must be a complete sentence ending in a full stop —
+  // the form the brief asks for and the judge reads.
+  if (line.indexOf(":", colon + 1) !== -1) {
+    throw new Error("Holiday must contain exactly one colon.");
+  }
+  if (!/^[A-Z][A-Za-z]*(?:[ -][A-Za-z]+)*$/.test(name)) {
+    throw new Error(
+      `Holiday name "${name}" must be capitalised words of letters, spaces or hyphens.`,
+    );
+  }
+  if (!celebration.endsWith(".") || celebration.length < 10) {
+    throw new Error(
+      "Celebration must be a complete sentence of at least 10 characters ending in a full stop.",
+    );
+  }
+  // No tab or other Unicode whitespace may hide inside the line:
+  // only the plain ASCII space is allowed, so the character count
+  // the gate sees is exactly the count validated here.
+  if (/[^\S ]/.test(line)) {
+    throw new Error("Holiday may only use plain ASCII spaces as whitespace.");
+  }
   // Double spaces would read as a typo to the judge and waste
   // characters from the 140-character budget. Reject them too.
   if (line.includes("  ")) {
@@ -85,15 +113,44 @@ function checkHoliday(line: string): void {
   }
 }
 
+// Resolve the output directory robustly: an unset, empty, or
+// whitespace-only MAKEFUN_OUTPUT_DIR falls back to "out" (an empty
+// value would otherwise write entry.txt into the cwd by accident),
+// and a relative value is resolved against the cwd explicitly so
+// the logged path is unambiguous wherever the program is run from.
+function resolveOutputDir(): string {
+  const raw = process.env.MAKEFUN_OUTPUT_DIR;
+  const trimmed = raw?.trim() ?? "";
+  const dir = trimmed.length > 0 ? trimmed : "out";
+  return isAbsolute(dir) ? dir : resolve(process.cwd(), dir);
+}
+
 async function main(): Promise<void> {
   checkHoliday(HOLIDAY);
 
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "out";
+  const outputDir = resolveOutputDir();
   const outputPath = join(outputDir, "entry.txt");
 
   await mkdir(outputDir, { recursive: true });
   await writeFile(outputPath, HOLIDAY, "utf8");
-  console.log(`Wrote ${HOLIDAY.length} characters to ${outputPath}`);
+
+  // Read-back verification: the file on disk must equal the intended
+  // text byte-for-byte (no trailing newline, no BOM, no truncation).
+  // Compare raw buffers, not decoded strings, so encoding damage
+  // that decodes to the same-looking text is still caught.
+  const expected = Buffer.from(HOLIDAY, "utf8");
+  const actual = await readFile(outputPath);
+  if (!actual.equals(expected)) {
+    throw new Error(
+      `Read-back mismatch at ${outputPath}: expected ${expected.length} bytes, found ${actual.length} bytes.`,
+    );
+  }
+  // Re-validate what actually landed on disk, not just the constant.
+  checkHoliday(actual.toString("utf8"));
+
+  console.log(
+    `Wrote and verified ${HOLIDAY.length} characters (${expected.length} bytes) at ${outputPath}`,
+  );
 }
 
 main().catch((error: unknown) => {
